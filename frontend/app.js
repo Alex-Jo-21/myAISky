@@ -1,9 +1,10 @@
 const $=id=>document.getElementById(id);
+function icon(c){return /뇌우/.test(c)?'⛈️':/눈/.test(c)?'❄️':/비|소나기|이슬비|빗방울/.test(c)?'🌧️':/안개/.test(c)?'🌫️':/흐림/.test(c)?'☁️':/구름/.test(c)?'⛅':'☀️'}
 async function load(){
  const w=await (await fetch('/api/weather')).json();
  $('s-temp').textContent=w.temperature+'°C';$('s-hum').textContent=w.humidity+'%';
  $('s-wind').textContent=w.wind_speed+' km/h';$('s-cond').textContent=w.condition;
- $('temp').textContent=w.temperature+'°C';$('cond').textContent=w.condition;
+ $('temp').textContent=w.temperature+'°C';$('cond').textContent=w.condition;$('icon').textContent=icon(w.condition);
  $('meta').textContent=w.location+' · '+w.source+' · '+w.updated;
  const t=w.trend.map(p=>p.temp),mn=Math.min(...t),mx=Math.max(...t),r=(mx-mn)||1;
  const pts=t.map((v,i)=>[20+i*(460/(t.length-1||1)),120-(v-mn)/r*90]);
