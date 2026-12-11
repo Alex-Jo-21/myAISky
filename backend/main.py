@@ -74,15 +74,10 @@ def load_env(path: Path) -> None:
 load_env(BASE_DIR.parent / ".env")
 
 # 위치: 서울 (기상청 격자 nx=55, ny=127)
-LAT, LON = 37.5665, 126.9780
+SOURCE_NAME = "Korea Meteorological Administration (KMA)"
 KMA_NX, KMA_NY = 55, 127
 KMA_BASE_URL = "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0"
 KMA_API_KEY = os.getenv("KMA_API_KEY", "")  # 환경변수 / .env 에서만 읽음 (코드에 하드코딩 금지)
-
-WMO = {0: "맑음", 1: "대체로 맑음", 2: "구름 조금", 3: "흐림", 45: "안개", 48: "안개",
-       51: "이슬비", 53: "이슬비", 55: "이슬비", 61: "비", 63: "비", 65: "강한 비",
-       71: "눈", 73: "눈", 75: "강한 눈", 80: "소나기", 81: "소나기", 82: "강한 소나기",
-       95: "뇌우", 96: "뇌우", 99: "뇌우"}
 
 AGENT_LOGS: list[dict] = []
 _cache: dict = {"t": 0, "data": None}
@@ -122,13 +117,16 @@ def fetch_kma_weather() -> dict:
     t = now - timedelta(minutes=40)
     ncst = {i["category"]: i["obsrValue"]
             for i in _kma_get("getUltraSrtNcst", t.strftime("%Y%m%d"), f"{t.hour:02d}00", 10)}
-    # 초단기예보: 매시 30분 생성, 45분 이후 제공
-    t = now - timedelta(minutes=45)
-    fcst = _kma_get("getUltraSrtFcst", t.strftime("%Y%m%d"), f"{t.hour:02d}30", 60)
-    slots: dict = {}
-    for i in fcst:
-        slots.setdefault((i["fcstDate"], i["fcstTime"]), {})[i["category"]] = i["fcstValue"]
-    ordered = sorted(slots.items())
+    # 초단기예보(하늘상태, 6시간 기온 추이): 보조 데이터 - 실패해도 실황은 유지
+    ordered: list = []
+    try:
+        t = now - timedelta(minutes=45)  # 매시 30분 생성, 45분 이후 제공
+        slots: dict = {}
+        for i in _kma_get("getUltraSrtFcst", t.strftime("%Y%m%d"), f"{t.hour:02d}30", 60):
+            slots.setdefault((i["fcstDate"], i["fcstTime"]), {})[i["category"]] = i["fcstValue"]
+        ordered = sorted(slots.items())
+    except Exception as e:
+        log(f"초단기예보 조회 실패(실황은 정상): {_scrub(str(e))}", "WARN")
 
     pty = {"1": "비", "2": "비/눈", "3": "눈", "5": "빗방울", "6": "빗방울/눈날림", "7": "눈날림"}
     sky = {"1": "맑음", "3": "구름많음", "4": "흐림"}
@@ -141,42 +139,18 @@ def fetch_kma_weather() -> dict:
             "wind_speed": float(ncst["WSD"]), "condition": condition, "trend": trend}
 
 
-def fetch_open_meteo() -> dict:
-    """키가 필요 없는 공개 날씨 데이터(Open-Meteo)."""
-    r = requests.get(
-        "https://api.open-meteo.com/v1/forecast",
-        params={"latitude": LAT, "longitude": LON, "timezone": "Asia/Seoul", "forecast_days": 2,
-                "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
-                "hourly": "temperature_2m"},
-        timeout=8,
-    )
-    r.raise_for_status()
-    j = r.json()
-    c = j["current"]
-    hours, temps = j["hourly"]["time"], j["hourly"]["temperature_2m"]
-    start = next((i for i, t in enumerate(hours) if t >= c["time"]), 0)
-    return {"temperature": c["temperature_2m"], "humidity": c["relative_humidity_2m"],
-            "wind_speed": c["wind_speed_10m"], "condition": WMO.get(c["weather_code"], "알 수 없음"),
-            "trend": [{"time": h[11:16], "temp": t} for h, t in zip(hours[start:start + 12], temps[start:start + 12])]}
-
-
 def get_weather(force: bool = False) -> dict:
     if not force and _cache["data"] and time.time() - _cache["t"] < 300:
         return _cache["data"]
     data, source = None, ""
     if KMA_API_KEY:
         try:
-            data, source = fetch_kma_weather(), "기상청 (KMA)"
+            data, source = fetch_kma_weather(), SOURCE_NAME
         except Exception as e:
-            log(f"기상청 API 실패, 대체 소스 사용: {_scrub(str(e))}", "WARN")
+            log(f"{SOURCE_NAME} 호출 실패: {_scrub(str(e))}", "WARN")
     else:
-        log("KMA_API_KEY 미설정 - 대체 소스 사용", "WARN")
-    if data is None:
-        try:
-            data, source = fetch_open_meteo(), "Open-Meteo (대체)"
-        except Exception as e:
-            log(f"Open-Meteo 실패: {_scrub(str(e))}", "WARN")
-    if data is None:  # 모든 API 실패 시 샘플 데이터
+        log("KMA_API_KEY 미설정 (.env 확인)", "WARN")
+    if data is None:  # KMA 실패 시 샘플 데이터 (DB에는 저장하지 않음)
         data = {"temperature": 18.0, "humidity": 55.0, "wind_speed": 2.5, "condition": "샘플 데이터",
                 "trend": [{"time": f"{h:02d}:00", "temp": 15 + (h % 12) * 0.6} for h in range(12)]}
         source = "fallback"
@@ -187,7 +161,7 @@ def get_weather(force: bool = False) -> dict:
             data["record_id"] = save_weather(data["temperature"], data["condition"])
         except sqlite3.Error as e:
             log(f"DB 저장 실패: {e}", "WARN")
-    log(f"기상 데이터 수신 ({source}): {data['temperature']}°C, {data['condition']}")
+    log(f"기상 데이터 수신 [{source}]: {data['temperature']}°C, {data['condition']}")
     return data
 
 

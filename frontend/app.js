@@ -6,6 +6,7 @@ async function load(){
  $('s-wind').textContent=w.wind_speed+' km/h';$('s-cond').textContent=w.condition;
  $('temp').textContent=w.temperature+'°C';$('cond').textContent=w.condition;$('icon').textContent=icon(w.condition);
  $('meta').textContent=w.location+' · '+w.source+' · '+w.updated;
+ if(!w.trend.length){$('chart').innerHTML='';logs();return}
  const t=w.trend.map(p=>p.temp),mn=Math.min(...t),mx=Math.max(...t),r=(mx-mn)||1;
  const pts=t.map((v,i)=>[20+i*(460/(t.length-1||1)),120-(v-mn)/r*90]);
  $('chart').innerHTML='<polyline fill="none" stroke="#3d5a80" stroke-width="3" points="'+pts.map(p=>p.join(',')).join(' ')+'"/>'
