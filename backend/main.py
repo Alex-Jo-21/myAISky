@@ -100,6 +100,7 @@ KMA_BASE_URL = "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0"
 KMA_API_KEY = os.getenv("KMA_API_KEY", "")  # 환경변수 / .env 에서만 읽음 (코드에 하드코딩 금지)
 
 AGENT_LOGS: list[dict] = []
+_last_good: dict[str, dict] = {}  # region id -> 마지막 KMA 정상 응답 (실패 시 폴백용)
 _cache: dict[str, dict] = {}  # region id -> {"t": ts, "data": {...}}
 
 
@@ -114,20 +115,34 @@ def _scrub(text: str) -> str:
 
 
 def _kma_get(endpoint: str, base_date: str, base_time: str, rows: int, nx: int, ny: int) -> list[dict]:
-    r = requests.get(
-        f"{KMA_BASE_URL}/{endpoint}",
-        params={"serviceKey": KMA_API_KEY, "pageNo": 1, "numOfRows": rows, "dataType": "JSON",
-                "base_date": base_date, "base_time": base_time, "nx": nx, "ny": ny},
-        timeout=8,
-    )
-    r.raise_for_status()
+    try:
+        r = requests.get(
+            f"{KMA_BASE_URL}/{endpoint}",
+            params={"serviceKey": KMA_API_KEY, "pageNo": 1, "numOfRows": rows, "dataType": "JSON",
+                    "base_date": base_date, "base_time": base_time, "nx": nx, "ny": ny},
+            timeout=8,
+        )
+    except requests.RequestException as e:  # 예외 메시지에 요청 URL(키 포함)이 들어갈 수 있어 유형만 기록
+        raise RuntimeError(f"기상청 호출 실패({type(e).__name__})") from None
+    if r.status_code != 200:  # raise_for_status는 URL(키 포함)을 메시지에 넣으므로 사용하지 않음
+        hint = " (403: 키 미등록/만료/승인대기 - 코드 문제 아님)" if r.status_code == 403 else ""
+        raise RuntimeError(f"기상청 HTTP {r.status_code}{hint}")
     try:
         body = r.json()["response"]
-    except ValueError:  # 인증 오류 시 XML이 내려오는 경우
-        raise RuntimeError(f"기상청 응답 오류: {_scrub(r.text[:160])}")
-    if body["header"]["resultCode"] != "00":
-        raise RuntimeError(f"기상청 오류 {body['header']['resultCode']}: {body['header']['resultMsg']}")
-    return body["body"]["items"]["item"]
+        code = body["header"]["resultCode"]
+    except (ValueError, KeyError, TypeError):  # 인증 오류 시 XML 등 비JSON/스키마 불일치
+        raise RuntimeError(f"기상청 응답 형식 오류: {_scrub(r.text[:160])}") from None
+    if code != "00":
+        raise RuntimeError(f"기상청 오류 {code}: {body['header'].get('resultMsg', '')}")
+    try:
+        items = body["body"]["items"]["item"]
+    except (KeyError, TypeError):  # NODATA 등으로 items가 비어 있는 경우
+        raise RuntimeError("기상청 응답에 items 없음") from None
+    if isinstance(items, dict):
+        items = [items]
+    if not items:
+        raise RuntimeError("기상청 응답 items 비어 있음")
+    return items
 
 
 def fetch_kma_weather(nx: int, ny: int) -> dict:
@@ -172,13 +187,25 @@ def get_weather(region: str = DEFAULT_REGION, force: bool = False) -> dict:
             log(f"[{name}] {SOURCE_NAME} 호출 실패: {_scrub(str(e))}", "WARN")
     else:
         log("KMA_API_KEY 미설정 (.env 확인)", "WARN")
-    if data is None:  # KMA 실패 시 샘플 데이터 (DB에는 저장하지 않음)
+    if data is None and region in _last_good:  # KMA 실패 시 마지막 정상값 재사용 (DB 재저장 안 함)
+        data = dict(_last_good[region])
+        source = "cache"
+        log(f"[{name}] KMA 실패 - 마지막 정상값 사용 (기준 {data.get('updated')})", "WARN")
+        data["stale_since"] = data.get("stale_since") or data.get("updated")
+        data.pop("record_id", None)
+    if data is None:  # 캐시도 없으면 샘플 데이터 (DB에는 저장하지 않음)
         data = {"temperature": 18.0, "humidity": 55.0, "wind_speed": 2.5, "condition": "샘플 데이터",
                 "trend": [{"time": f"{h:02d}:00", "temp": 15 + (h % 12) * 0.6} for h in range(12)]}
         source = "fallback"
-    data.update(region=region, location=name, source=source, updated=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    if source == SOURCE_NAME:
+        data.pop("stale_since", None)
+        data.update(region=region, location=name, source=source, updated=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    else:  # cache/fallback: updated(마지막 정상 시각)는 유지, 출처만 갱신
+        data.update(region=region, location=name, source=source)
+        data.setdefault("updated", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     _cache[region] = {"t": time.time(), "data": data}
-    if source != "fallback":
+    if source == SOURCE_NAME:
+        _last_good[region] = dict(data)
         try:
             data["record_id"] = save_weather(data["temperature"], data["condition"], region)
         except sqlite3.Error as e:
