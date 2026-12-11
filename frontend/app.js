@@ -15,7 +15,9 @@ async function load(){
  $('s-temp').textContent=w.temperature+'°C';$('s-hum').textContent=w.humidity+'%';
  $('s-wind').textContent=w.wind_speed+' km/h';$('s-cond').textContent=w.condition;
  $('temp').textContent=w.temperature+'°C';$('cond').textContent=w.condition;$('icon').textContent=icon(w.condition);
- $('meta').textContent=w.location+' · '+w.source+' · '+w.updated;
+ const src=w.source==='cache'?'⚠️ 캐시(KMA 호출 실패, 마지막 정상값)':w.source==='fallback'?'⚠️ 샘플 데이터(KMA 호출 실패)':w.source;
+ $('meta').textContent=w.location+' · '+src+' · '+w.updated;
+ $('meta').style.color=(w.source==='cache'||w.source==='fallback')?'#b45309':'';
  if(!w.trend.length){$('chart').innerHTML='';logs();return}
  const t=w.trend.map(p=>p.temp),mn=Math.min(...t),mx=Math.max(...t),r=(mx-mn)||1;
  const pts=t.map((v,i)=>[20+i*(460/(t.length-1||1)),120-(v-mn)/r*90]);
