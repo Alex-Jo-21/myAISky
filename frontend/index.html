@@ -5,6 +5,7 @@
 <div class="container">
 <header><div><h1>myAISky</h1><div class="sub">AI Weather &amp; Agent Monitoring Dashboard</div></div>
 <div class="badge">24/7 Sandbox Active</div></header>
+<div class="regionbar"><label for="region">📍 지역</label><select id="region"></select></div>
 <section class="stats">
 <div class="stat"><small>기온</small><b id="s-temp">-</b></div>
 <div class="stat"><small>습도</small><b id="s-hum">-</b></div>
@@ -17,7 +18,7 @@
 <h2 style="margin-top:18px">온도 트렌드 (12시간)</h2><svg id="chart" viewBox="0 0 500 160" width="100%"></svg></div>
 <div class="logs"><h2>AI 에이전트 실시간 로그</h2><div id="logs"></div></div></section>
 <section class="card panel" style="margin-top:18px"><h2 style="margin:0">Manual Control Panel</h2>
-<button onclick="act('/api/sync')">데이터 동기화</button>
-<button class="alt" onclick="act('/api/report',{title:'Daily Weather Report'})">리포트 생성</button><span id="out"></span></section>
+<button onclick="act('/api/sync?region='+region)">데이터 동기화</button>
+<button class="alt" onclick="act('/api/report',{title:'Daily Weather Report',region})">리포트 생성</button><span id="out"></span></section>
 </div>
 <script src="/static/app.js"></script></body></html>

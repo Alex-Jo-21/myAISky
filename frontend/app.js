@@ -1,7 +1,17 @@
 const $=id=>document.getElementById(id);
 function icon(c){return /뇌우/.test(c)?'⛈️':/눈/.test(c)?'❄️':/비|소나기|이슬비|빗방울/.test(c)?'🌧️':/안개/.test(c)?'🌫️':/흐림/.test(c)?'☁️':/구름/.test(c)?'⛅':'☀️'}
+let region=localStorage.getItem('region')||'seoul';
+async function initRegions(){
+ const r=await (await fetch('/api/regions')).json(),sel=$('region');
+ if(!r.items.some(i=>i.id===region))region=r.default;
+ sel.innerHTML=r.items.map(i=>'<option value="'+i.id+'">'+i.name+'</option>').join('');
+ sel.value=region;
+ sel.onchange=()=>{region=sel.value;localStorage.setItem('region',region);load()};
+}
 async function load(){
- const w=await (await fetch('/api/weather')).json();
+ const res=await fetch('/api/weather?region='+region);
+ if(!res.ok){$('out').textContent='지역 데이터를 불러오지 못했습니다';return}
+ const w=await res.json();
  $('s-temp').textContent=w.temperature+'°C';$('s-hum').textContent=w.humidity+'%';
  $('s-wind').textContent=w.wind_speed+' km/h';$('s-cond').textContent=w.condition;
  $('temp').textContent=w.temperature+'°C';$('cond').textContent=w.condition;$('icon').textContent=icon(w.condition);
@@ -17,4 +27,4 @@ async function logs(){const l=await (await fetch('/api/logs')).json();
  $('logs').innerHTML=l.map(e=>'<div class="'+e.level+'"><span class="t">['+e.time+']</span> '+e.msg+'</div>').join('');$('logs').scrollTop=1e9}
 async function act(u,b){const r=await (await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})})).json();
  $('out').textContent=r.summary||'동기화 완료';load()}
-load();setInterval(load,60000);
+initRegions().then(load);setInterval(load,60000);

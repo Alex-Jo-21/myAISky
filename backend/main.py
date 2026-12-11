@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import requests
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -41,17 +41,21 @@ def init_db() -> None:
                    id INTEGER PRIMARY KEY AUTOINCREMENT,
                    temperature REAL NOT NULL,
                    condition TEXT NOT NULL,
-                   timestamp TEXT NOT NULL
+                   timestamp TEXT NOT NULL,
+                   region TEXT NOT NULL DEFAULT 'seoul'
                )"""
         )
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(weather_logs)")]
+        if "region" not in cols:  # 기존 DB 마이그레이션
+            conn.execute("ALTER TABLE weather_logs ADD COLUMN region TEXT NOT NULL DEFAULT 'seoul'")
 
 
-def save_weather(temperature: float, condition: str) -> int:
+def save_weather(temperature: float, condition: str, region: str = "seoul") -> int:
     """값은 항상 파라미터 바인딩(?)으로 전달 -> SQL 인젝션 방지."""
     with db_connect() as conn:
         cur = conn.execute(
-            "INSERT INTO weather_logs (temperature, condition, timestamp) VALUES (?, ?, ?)",
-            (float(temperature), str(condition), datetime.now().isoformat(timespec="seconds")),
+            "INSERT INTO weather_logs (temperature, condition, timestamp, region) VALUES (?, ?, ?, ?)",
+            (float(temperature), str(condition), datetime.now().isoformat(timespec="seconds"), region),
         )
         return cur.lastrowid
 
@@ -73,14 +77,30 @@ def load_env(path: Path) -> None:
 
 load_env(BASE_DIR.parent / ".env")
 
-# 위치: 서울 (기상청 격자 nx=55, ny=127)
+# 지역별 기상청 격자 좌표
 SOURCE_NAME = "Korea Meteorological Administration (KMA)"
-KMA_NX, KMA_NY = 55, 127
+DEFAULT_REGION = "seoul"
+# id: (표시명, 기상청 격자 nx, ny)
+REGIONS = {
+    "seoul": ("서울", 55, 127),
+    "incheon": ("인천", 55, 124),
+    "suwon": ("수원", 60, 121),
+    "chuncheon": ("춘천", 73, 134),
+    "gangneung": ("강릉", 92, 131),
+    "daejeon": ("대전", 67, 100),
+    "sejong": ("세종", 66, 103),
+    "jeonju": ("전주", 63, 89),
+    "gwangju": ("광주", 58, 74),
+    "daegu": ("대구", 89, 90),
+    "ulsan": ("울산", 102, 84),
+    "busan": ("부산", 98, 76),
+    "jeju": ("제주", 52, 38),
+}
 KMA_BASE_URL = "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0"
 KMA_API_KEY = os.getenv("KMA_API_KEY", "")  # 환경변수 / .env 에서만 읽음 (코드에 하드코딩 금지)
 
 AGENT_LOGS: list[dict] = []
-_cache: dict = {"t": 0, "data": None}
+_cache: dict[str, dict] = {}  # region id -> {"t": ts, "data": {...}}
 
 
 def log(msg: str, level: str = "INFO") -> None:
@@ -93,11 +113,11 @@ def _scrub(text: str) -> str:
     return text.replace(KMA_API_KEY, "***") if KMA_API_KEY else text
 
 
-def _kma_get(endpoint: str, base_date: str, base_time: str, rows: int) -> list[dict]:
+def _kma_get(endpoint: str, base_date: str, base_time: str, rows: int, nx: int, ny: int) -> list[dict]:
     r = requests.get(
         f"{KMA_BASE_URL}/{endpoint}",
         params={"serviceKey": KMA_API_KEY, "pageNo": 1, "numOfRows": rows, "dataType": "JSON",
-                "base_date": base_date, "base_time": base_time, "nx": KMA_NX, "ny": KMA_NY},
+                "base_date": base_date, "base_time": base_time, "nx": nx, "ny": ny},
         timeout=8,
     )
     r.raise_for_status()
@@ -110,19 +130,19 @@ def _kma_get(endpoint: str, base_date: str, base_time: str, rows: int) -> list[d
     return body["body"]["items"]["item"]
 
 
-def fetch_kma_weather() -> dict:
+def fetch_kma_weather(nx: int, ny: int) -> dict:
     """기상청 초단기실황(현재 기온/습도/풍속/강수형태) + 초단기예고(하늘상태, 6시간 기온 추이)."""
     now = datetime.now()
     # 실황: 매시 정각 생성, 40분 이후 제공
     t = now - timedelta(minutes=40)
     ncst = {i["category"]: i["obsrValue"]
-            for i in _kma_get("getUltraSrtNcst", t.strftime("%Y%m%d"), f"{t.hour:02d}00", 10)}
+            for i in _kma_get("getUltraSrtNcst", t.strftime("%Y%m%d"), f"{t.hour:02d}00", 10, nx, ny)}
     # 초단기예보(하늘상태, 6시간 기온 추이): 보조 데이터 - 실패해도 실황은 유지
     ordered: list = []
     try:
         t = now - timedelta(minutes=45)  # 매시 30분 생성, 45분 이후 제공
         slots: dict = {}
-        for i in _kma_get("getUltraSrtFcst", t.strftime("%Y%m%d"), f"{t.hour:02d}30", 60):
+        for i in _kma_get("getUltraSrtFcst", t.strftime("%Y%m%d"), f"{t.hour:02d}30", 60, nx, ny):
             slots.setdefault((i["fcstDate"], i["fcstTime"]), {})[i["category"]] = i["fcstValue"]
         ordered = sorted(slots.items())
     except Exception as e:
@@ -139,46 +159,61 @@ def fetch_kma_weather() -> dict:
             "wind_speed": float(ncst["WSD"]), "condition": condition, "trend": trend}
 
 
-def get_weather(force: bool = False) -> dict:
-    if not force and _cache["data"] and time.time() - _cache["t"] < 300:
-        return _cache["data"]
+def get_weather(region: str = DEFAULT_REGION, force: bool = False) -> dict:
+    name, nx, ny = REGIONS[region]
+    hit = _cache.get(region)
+    if not force and hit and time.time() - hit["t"] < 300:
+        return hit["data"]
     data, source = None, ""
     if KMA_API_KEY:
         try:
-            data, source = fetch_kma_weather(), SOURCE_NAME
+            data, source = fetch_kma_weather(nx, ny), SOURCE_NAME
         except Exception as e:
-            log(f"{SOURCE_NAME} 호출 실패: {_scrub(str(e))}", "WARN")
+            log(f"[{name}] {SOURCE_NAME} 호출 실패: {_scrub(str(e))}", "WARN")
     else:
         log("KMA_API_KEY 미설정 (.env 확인)", "WARN")
     if data is None:  # KMA 실패 시 샘플 데이터 (DB에는 저장하지 않음)
         data = {"temperature": 18.0, "humidity": 55.0, "wind_speed": 2.5, "condition": "샘플 데이터",
                 "trend": [{"time": f"{h:02d}:00", "temp": 15 + (h % 12) * 0.6} for h in range(12)]}
         source = "fallback"
-    data.update(location="Seoul", source=source, updated=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-    _cache.update(t=time.time(), data=data)
+    data.update(region=region, location=name, source=source, updated=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    _cache[region] = {"t": time.time(), "data": data}
     if source != "fallback":
         try:
-            data["record_id"] = save_weather(data["temperature"], data["condition"])
+            data["record_id"] = save_weather(data["temperature"], data["condition"], region)
         except sqlite3.Error as e:
             log(f"DB 저장 실패: {e}", "WARN")
-    log(f"기상 데이터 수신 [{source}]: {data['temperature']}°C, {data['condition']}")
+    log(f"[{name}] 기상 데이터 수신 [{source}]: {data['temperature']}°C, {data['condition']}")
     return data
 
 
+def valid_region(region: str) -> str:
+    if region not in REGIONS:
+        raise HTTPException(status_code=404, detail=f"알 수 없는 지역: {region}")
+    return region
+
+
+@app.get("/api/regions")
+def api_regions():
+    return {"default": DEFAULT_REGION,
+            "items": [{"id": k, "name": v[0]} for k, v in REGIONS.items()]}
+
+
 @app.get("/api/weather")
-def api_weather(refresh: bool = False):
-    return get_weather(force=refresh)
+def api_weather(region: str = DEFAULT_REGION, refresh: bool = False):
+    return get_weather(valid_region(region), force=refresh)
 
 
 @app.get("/api/history")
-def api_history(limit: int = Query(20, ge=1, le=500), offset: int = Query(0, ge=0)):
-    """DB에 적재된 기상 기록을 최신순으로 조회."""
+def api_history(region: str | None = None, limit: int = Query(20, ge=1, le=500), offset: int = Query(0, ge=0)):
+    """DB에 적재된 기상 기록을 최신순으로 조회. region 지정 시 해당 지역만."""
+    where, args = ("WHERE region = ?", [valid_region(region)]) if region else ("", [])
     with db_connect() as conn:
         rows = conn.execute(
-            "SELECT id, temperature, condition, timestamp FROM weather_logs ORDER BY id DESC LIMIT ? OFFSET ?",
-            (limit, offset),
+            f"SELECT id, temperature, condition, timestamp, region FROM weather_logs {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+            (*args, limit, offset),
         ).fetchall()
-        total = conn.execute("SELECT COUNT(*) FROM weather_logs").fetchone()[0]
+        total = conn.execute(f"SELECT COUNT(*) FROM weather_logs {where}", args).fetchone()[0]
     return {"total": total, "items": [dict(r) for r in rows]}
 
 
@@ -189,19 +224,20 @@ def api_logs():
 
 class ReportRequest(BaseModel):
     title: str = "Daily Weather Report"
+    region: str = DEFAULT_REGION
 
 
 @app.post("/api/sync")
-def api_sync():
-    w = get_weather(force=True)
-    log("수동 데이터 동기화 완료")
+def api_sync(region: str = DEFAULT_REGION):
+    w = get_weather(valid_region(region), force=True)
+    log(f"[{w['location']}] 수동 데이터 동기화 완료")
     return {"ok": True, "weather": w}
 
 
 @app.post("/api/report")
 def api_report(req: ReportRequest):
-    w = get_weather()
-    log(f"리포트 생성: {req.title}")
+    w = get_weather(valid_region(req.region))
+    log(f"[{w['location']}] 리포트 생성: {req.title}")
     return {"ok": True, "title": req.title,
             "summary": f"{w['location']} 현재 {w['temperature']}°C, {w['condition']}, 습도 {w['humidity']}%, 풍속 {w['wind_speed']}km/h"}
 
